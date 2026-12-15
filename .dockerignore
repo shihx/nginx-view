@@ -1,0 +1,22 @@
+# 构建与运行无关的都排掉，镜像层更小、构建更快
+.venv
+.venv/**
+__pycache__
+**/__pycache__
+*.pyc
+.pytest_cache
+.git
+.git/**
+docs
+data
+dist
+build
+*.spec
+tests
+scripts
+*.md
+!README.md
+web/node_modules
+web/node_modules/**
+web/dist
+.pytest_cache/**

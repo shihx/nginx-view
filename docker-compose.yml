@@ -1,0 +1,41 @@
+services:
+  nginx-view:
+    build: .
+    image: nginx-view:0.1.0
+    container_name: nginx-view
+    restart: unless-stopped
+    ports:
+      # 控制台：只给本机用就写 "127.0.0.1:8000:8000"
+      - "127.0.0.1:8000:8000"
+      # 数据面：按你实际配置的站点端口逐个加，例如
+      - "8080:8080"
+      - "8085:8085"
+    volumes:
+      # SQLite、证书都在这里，删容器不丢配置
+      - ./data:/data
+      # 需要「本地文件夹」类站点时，把宿主目录挂进来，站点里填容器内路径
+      # - ./www:/srv/www:ro
+    environment:
+      TZ: Asia/Shanghai
+      NGINXVIEW_ADMIN_HOST: 0.0.0.0
+      NGINXVIEW_ADMIN_PORT: "8000"
+      NGINXVIEW_BIND: 0.0.0.0
+      # 首次启动自动建管理员（没有管理员时才生效），改掉再启容器
+      NGINXVIEW_ADMIN_USER: admin
+      NGINXVIEW_ADMIN_PASSWORD: ${NGINXVIEW_ADMIN_PASSWORD:-ChangeMe@2026}
+      # 前面挂了 HTTPS 反代就打开，让会话 Cookie 带 Secure
+      # NGINXVIEW_COOKIE_SECURE: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status==200 else 1)"
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

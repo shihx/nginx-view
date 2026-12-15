@@ -1,0 +1,128 @@
+# ============================================================================
+# nginx-view 提交过滤规则
+# 原则：源码、内置依赖、前端产物、文档、部署脚本要进仓库；
+#      运行期数据、缓存、打包产物、调试临时文件一律不进。
+# ============================================================================
+
+# ---------- 运行时数据（最危险，绝对不要提交）----------
+# data/ 里有 SQLite（含控制台管理员的密码哈希与会话密钥）和证书私钥
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+certs/*.key
+
+# ---------- Python 解释器与缓存 ----------
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+# 注意：不要忽略 *.pyd / *.so —— vendor 里 aiohttp、cryptography、pydantic-core 的
+# 编译产物就是这两种后缀，缺了它们依赖直接跑不起来
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+*.egg-info/
+*.egg
+/build/
+
+# ---------- 前端 ----------
+# 注意：web/dist 要提交——源码模式直接起服务就靠它，目标机不必装 Node
+web/node_modules/
+npm-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# ---------- 打包产物 ----------
+# 只忽略项目根的 dist/，别把 web/dist（前端产物，要提交）也带走
+/dist/
+*.spec
+*.manifest
+*.pkg
+release/
+
+# ---------- 日志 ----------
+*.log
+logs/
+log/
+/log
+run*.log
+*.pid
+startup.log
+nohup.out
+
+# ---------- 调试 / 临时文件（助手排查时产生的那类）----------
+# 临时脚本：以 _ 或 tmp_ 开头、放在 tmp/ 目录下的
+scripts/_*.py
+scripts/tmp_*.py
+scripts/scratch/
+tmp/
+temp/
+scratch/
+.scratch/
+_tmp/
+_scratch/
+__scratch__/
+*.tmp
+*.temp
+*.bak
+*.backup
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+.~*
+# 截图/导出的临时对照物（docs/screens 里是正式文档图，不在此列）
+*.canvas.png
+tmp_*.png
+tmp_*.jpg
+tmp_*.json
+tmp_*.txt
+
+# ---------- 测试运行时产生的中间物 ----------
+tests/.tmp/
+tests/_output/
+.pytest_tmp/
+report.html
+junit*.xml
+# 说明：tests/test_*.py 是回归用例（97 个），属于源码，不要忽略 tests/ 目录
+
+# ---------- 编辑器与系统 ----------
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+
+# ---------- 本地私有配置 ----------
+# 想放自己的环境变量就用这个文件，别改 packaging/nginx-view.env
+.env
+.env.local
+nginx-view.local.env
+
+# ============================================================================
+# 必须提交的内容（别误加规则把它们挡掉）
+#   src/           后端源码
+#   web/src/       前端源码
+#   web/dist/      前端构建产物（源码模式直接用）
+#   vendor/        内置第三方库（win-cp313-x64 / linux-cp313-x64），迁移靠它
+#   scripts/       boot.py / vendor.py / reset_password.py / smoke*.py / demo_upstream.py
+#   tests/         回归用例
+#   packaging/     打包与 systemd 部署脚本
+#   docs/screens/  控制台截图
+#   start.bat start.sh requirements.txt pyproject.toml
+#   Dockerfile docker-compose.yml .dockerignore
+#   README.md PROJECT.md PLAN.md
+# ============================================================================
