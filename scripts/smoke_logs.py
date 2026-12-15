@@ -14,6 +14,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+from runtime_env import child_env  # noqa: E402  （同目录工具，负责把 src/vendor 挂进 PYTHONPATH）
 ADMIN = 18003
 PROXY = 18083
 UPSTREAM = 19300
@@ -64,7 +66,11 @@ def main() -> int:
     mock.daemon_threads = True
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
-    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), NGINXVIEW_DB=str(ROOT / "data" / "smoke_logs.db"))
+    _db = ROOT / "data" / "smoke_logs.db"
+    # 每次从空库开始：否则上一次跑完留下的站点会占着端口/名字，第二次直接 409
+    for _suffix in ("", "-wal", "-shm"):
+        (_db.parent / (_db.name + _suffix)).unlink(missing_ok=True)
+    env = child_env(NGINXVIEW_AUTH="off", NGINXVIEW_DB=_db)
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "nginxview.main:app", "--port", str(ADMIN), "--log-level", "warning"],
         env=env,

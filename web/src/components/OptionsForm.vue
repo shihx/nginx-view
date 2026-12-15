@@ -111,11 +111,72 @@ function presetFcgi(kind) {
   syncFcgi()
 }
 
+// 这批参数只对走 HTTP 的类型有意义；TCP/UDP/邮件/跳转的页面里不展示
+const httpLike = computed(() => ['http', 'static', 'spa', 'fastcgi'].includes(props.kind))
+
+// ---------------- gzip（gzip on / types / min_length / level） ----------------
+const gzipTypesText = computed({
+  get: () => (props.opts.gzip_types || []).join(', '),
+  set: (v) => {
+    props.opts.gzip_types = splitLines(v)
+  }
+})
+
+// ---------------- 基本认证（auth_basic） ----------------
+// 库里存的是 {SHA} 哈希，口令框永远是空的：填了就换新口令，留空表示沿用原来的
+const authRows = ref([])
+
+function rowsFromAuth() {
+  return Object.entries(props.opts.basic_auth_users || {}).map(([user, stored]) => ({
+    user,
+    secret: '',
+    stored
+  }))
+}
+
+function syncAuth() {
+  const out = {}
+  for (const row of authRows.value) {
+    const user = String(row.user || '').trim()
+    if (!user) continue
+    const secret = String(row.secret || '').trim()
+    if (secret) out[user] = secret
+    else if (row.stored) out[user] = row.stored
+  }
+  props.opts.basic_auth_users = out
+}
+
+function addAuth() {
+  authRows.value.push({ user: '', secret: '', stored: '' })
+}
+
+function removeAuth(index) {
+  authRows.value.splice(index, 1)
+  syncAuth()
+}
+
+// ---------------- 方法白名单（limit_except 的反向用法） ----------------
+const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+
+function hasMethod(name) {
+  return (props.opts.allow_methods || []).includes(name)
+}
+
+function toggleMethod(name) {
+  const current = new Set(props.opts.allow_methods || [])
+  if (current.has(name)) current.delete(name)
+  else current.add(name)
+  props.opts.allow_methods = METHODS.filter((m) => current.has(m))
+}
+
+// 放在 fcgiRows / authRows 都声明之后再建 watcher：immediate 会立刻跑一遍，
+// 早于 ref 声明会踩到 TDZ，认证用户列表就会是空的
 watch(
   () => [props.kind, props.opts],
   () => {
     ensureDefaults()
     fcgiRows.value = rowsFromOpts()
+    authRows.value = rowsFromAuth()
   },
   { immediate: true }
 )
@@ -136,6 +197,19 @@ function ensureDefaults() {
   }
   if (props.kind === 'udp' || props.kind === 'mail') {
     if (o.target == null) o.target = ''
+  }
+  if (['http', 'static', 'spa', 'fastcgi'].includes(props.kind)) {
+    if (o.gzip == null) o.gzip = false
+    if (o.gzip_min_length == null) o.gzip_min_length = 1024
+    if (o.gzip_level == null) o.gzip_level = 5
+    if (o.gzip_types == null) o.gzip_types = []
+    if (o.allow_methods == null) o.allow_methods = []
+    if (o.rate_limit_rps == null) o.rate_limit_rps = 0
+    if (o.rate_limit_burst == null) o.rate_limit_burst = 0
+    if (o.rate_limit_status == null) o.rate_limit_status = 503
+    if (o.conn_limit == null) o.conn_limit = 0
+    if (o.basic_auth_users == null) o.basic_auth_users = {}
+    if (o.basic_auth_realm == null) o.basic_auth_realm = 'nginx-view'
   }
 }
 
@@ -403,6 +477,119 @@ const indexText = computed({
       </div>
     </div>
     <span class="tip" style="display: block; margin: -4px 0 14px">支持单个 IP 与 CIDR；deny 优先，allow 为空表示不限。</span>
+
+    <!-- 方法白名单 -->
+    <template v-if="httpLike">
+      <div class="sec-title">允许的请求方法</div>
+      <div class="row" style="flex-wrap: wrap; gap: 6px 14px; margin-bottom: 6px">
+        <label v-for="m in METHODS" :key="m" class="check" style="flex: 0 0 auto">
+          <input type="checkbox" :checked="hasMethod(m)" @change="toggleMethod(m)" />
+          {{ m }}
+        </label>
+      </div>
+      <span class="tip" style="display: block; margin: -2px 0 14px">
+        全不选 = 不限制；勾了就只放行勾中的方法，其它方法回 405（响应里带 Allow 头）。
+      </span>
+    </template>
+
+    <!-- 基本认证 -->
+    <template v-if="httpLike">
+      <div class="sec-title">基本认证（auth_basic）</div>
+      <div v-for="(row, i) in authRows" :key="i" class="row" style="margin-bottom: 8px">
+        <div class="field" style="flex: 1">
+          <input v-model="row.user" class="input mono" placeholder="用户名" @input="syncAuth" />
+        </div>
+        <div class="field" style="flex: 1">
+          <input
+            v-model="row.secret"
+            type="password"
+            class="input mono"
+            :placeholder="row.stored ? '已设置，留空不改' : '口令'"
+            @input="syncAuth"
+          />
+        </div>
+        <div class="field" style="flex: 0 0 auto">
+          <button class="btn sm" type="button" @click="removeAuth(i)">删除</button>
+        </div>
+      </div>
+      <div v-if="!authRows.length" class="hdr-empty">没有用户 = 不校验；加一个用户名口令，访问就要输入</div>
+      <div class="row" style="margin-top: 8px">
+        <div class="field" style="flex: 0 0 auto">
+          <button class="btn sm" type="button" @click="addAuth">＋ 添加用户</button>
+        </div>
+        <div class="field" style="flex: 1">
+          <input v-model="opts.basic_auth_realm" class="input mono" placeholder="nginx-view" />
+          <span class="tip">提示语（realm），浏览器弹框里显示的名字。</span>
+        </div>
+      </div>
+      <span class="tip" style="display: block; margin-bottom: 14px">
+        口令不落明文：保存时算成 htpasswd 的 <code>{SHA}</code> 再入库。没带凭据返回 401 + <code>WWW-Authenticate</code>。
+      </span>
+    </template>
+
+    <!-- 压缩 -->
+    <template v-if="httpLike">
+      <div class="sec-title">压缩（gzip）</div>
+      <label class="check" style="margin-bottom: 10px">
+        <input v-model="opts.gzip" type="checkbox" />
+        对匹配的响应做 gzip 压缩
+      </label>
+      <template v-if="opts.gzip">
+        <div class="row">
+          <div class="field" style="flex: 0 0 150px">
+            <label>最小字节</label>
+            <input v-model.number="opts.gzip_min_length" type="number" min="0" step="128" class="input" />
+            <span class="tip">小于这个长度不压。</span>
+          </div>
+          <div class="field" style="flex: 0 0 130px">
+            <label>压缩级别</label>
+            <input v-model.number="opts.gzip_level" type="number" min="1" max="9" class="input" />
+            <span class="tip">1 最快，9 最小。</span>
+          </div>
+          <div class="field">
+            <label>压缩哪些类型（逗号分隔）</label>
+            <input
+              v-model="gzipTypesText"
+              class="input mono"
+              placeholder="text/css, application/json, image/svg+xml"
+            />
+            <span class="tip">留空用默认清单；<code>text/html</code> 永远会压，不用写。</span>
+          </div>
+        </div>
+      </template>
+      <span v-if="!opts.gzip" class="tip" style="display: block; margin: -2px 0 14px">
+        关着的时候响应原样透传；打开后按 <code>Accept-Encoding</code> 协商，压过的响应带 <code>Vary</code>。
+      </span>
+    </template>
+
+    <!-- 限流限连 -->
+    <template v-if="httpLike">
+      <div class="sec-title">限流 / 限连</div>
+      <div class="row">
+        <div class="field">
+          <label>每秒请求数（0 不限）</label>
+          <input v-model.number="opts.rate_limit_rps" type="number" min="0" step="1" class="input" />
+          <span class="tip">按「站点 + 客户端 IP」计数。</span>
+        </div>
+        <div class="field" style="flex: 0 0 130px">
+          <label>突发量</label>
+          <input v-model.number="opts.rate_limit_burst" type="number" min="0" step="1" class="input" />
+          <span class="tip">允许多攒几个不看速率。</span>
+        </div>
+        <div class="field" style="flex: 0 0 140px">
+          <label>超限状态码</label>
+          <select v-model.number="opts.rate_limit_status" class="select">
+            <option :value="503">503（nginx 默认）</option>
+            <option :value="429">429 太多请求</option>
+          </select>
+        </div>
+        <div class="field" style="flex: 0 0 140px">
+          <label>单 IP 并发上限</label>
+          <input v-model.number="opts.conn_limit" type="number" min="0" step="1" class="input" />
+          <span class="tip">0 不限，对齐 limit_conn。</span>
+        </div>
+      </div>
+    </template>
 
     <!-- 头 -->
     <template v-if="kind !== 'tcp'">

@@ -15,6 +15,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+from runtime_env import child_env  # noqa: E402  （同目录工具，负责把 src/vendor 挂进 PYTHONPATH）
 sys.path.insert(0, str(ROOT / "src"))
 
 from nginxview.certs import generate_self_signed  # noqa: E402
@@ -77,7 +79,10 @@ def main() -> int:
     cert_path, key_path = cert_dir / "smoke.crt", cert_dir / "smoke.key"
     generate_self_signed(cert_path, key_path, HOST, days=30)
 
-    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), NGINXVIEW_DB=str(ROOT / "data" / "smoke_tls.db"))
+    _db = ROOT / "data" / "smoke_tls.db"
+    for _suffix in ("", "-wal", "-shm"):
+        (_db.parent / (_db.name + _suffix)).unlink(missing_ok=True)
+    env = child_env(NGINXVIEW_AUTH="off", NGINXVIEW_DB=_db)
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "nginxview.main:app", "--port", str(ADMIN), "--log-level", "warning"],
         env=env,

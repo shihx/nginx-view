@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-from aiohttp import web
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime_env  # noqa: E402,F401  把 src 与 vendor 依赖挂进 sys.path，没装 pip 也能跑
+
+from aiohttp import web  # noqa: E402
 
 
 async def index(request: web.Request) -> web.Response:

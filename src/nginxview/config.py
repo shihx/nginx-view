@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -39,6 +41,28 @@ KIND_FILES = ("static", "spa", "fastcgi")
 # nginx 里能配、这里不支持的东西，明确挡掉比默默忽略好
 DEFAULT_INDEX = ("index.html", "index.htm")
 MB = 1024 * 1024
+
+# gzip_types 的默认值。nginx 里 text/html 是隐含的，永远会压，这里也按同样规则处理
+DEFAULT_GZIP_TYPES = (
+    "text/css",
+    "text/plain",
+    "text/xml",
+    "text/javascript",
+    "application/javascript",
+    "application/json",
+    "application/xml",
+    "application/xhtml+xml",
+    "image/svg+xml",
+)
+
+# 可在「方法白名单」里选的 HTTP 方法（对应 nginx 的 limit_except 反向写法）
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+
+def hash_basic_password(password: str) -> str:
+    """生成 htpasswd 兼容的 {SHA} 口令，库里不落明文。"""
+    digest = hashlib.sha1(password.encode("utf-8")).digest()
+    return "{SHA}" + base64.b64encode(digest).decode("ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +99,23 @@ class Options:
     request_headers: tuple[tuple[str, str], ...] = ()  # 追加/覆盖发给上游的请求头
     response_headers: tuple[tuple[str, str], ...] = ()  # 追加给客户端的响应头
     access_log: bool = True
+    allow_methods: tuple[str, ...] = ()  # 空 = 不限，对应 nginx 的 limit_except 反向用法
+
+    # 鉴权（auth_basic）
+    basic_auth_users: tuple[tuple[str, str], ...] = ()  # (用户名, {SHA}口令)
+    basic_auth_realm: str = "nginx-view"
+
+    # 限流限连（limit_req / limit_conn）
+    rate_limit_rps: float = 0.0  # 每秒放行的请求数，0 = 不限
+    rate_limit_burst: int = 0  # 允许的突发量（漏桶容量）
+    rate_limit_status: int = 503  # 超限返回码，nginx 默认 503，也可选 429
+    conn_limit: int = 0  # 单个客户端 IP 的并发连接上限，0 = 不限
+
+    # 压缩（gzip）
+    gzip: bool = False
+    gzip_types: tuple[str, ...] = DEFAULT_GZIP_TYPES
+    gzip_min_length: int = 1024
+    gzip_level: int = 5
 
     # static / spa
     root: str = ""
@@ -328,6 +369,52 @@ def _as_fcgi_params(raw: dict) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+def _as_methods(raw: dict) -> tuple[str, ...]:
+    """allow_methods：统一大写，非法方法名直接报错。"""
+    out: list[str] = []
+    for item in _as_str_list(raw, "allow_methods"):
+        name = item.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3,10}", name):
+            raise ConfigError(f"HTTP 方法名不合法：{item!r}")
+        if name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+def _as_basic_users(raw: dict) -> tuple[tuple[str, str], ...]:
+    """basic_auth_users：接受 {用户: 口令} 或 ["用户:口令"]。
+
+    口令写成明文就当场算成 {SHA}，库里只存哈希；已经是 {SHA}/{PLAIN} 的按原样保留，
+    这样前端把接口返回值原样提交回来也不会把哈希二次哈希掉。
+    """
+    value = raw.get("basic_auth_users")
+    if not value:
+        return ()
+    items = value.items() if isinstance(value, dict) else value
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for user, secret in items:
+        name = str(user).strip()
+        if not name:
+            continue
+        if any(ch in name for ch in ": \t\r\n"):
+            raise ConfigError(f"基本认证用户名不能含空格或冒号：{name!r}")
+        if name in seen:
+            continue
+        text = str(secret if secret is not None else "").strip()
+        if not text:
+            raise ConfigError(f"基本认证用户 {name} 没有填口令")
+        if text.startswith("{SHA}"):
+            stored = text
+        elif text.startswith("{PLAIN}"):
+            stored = text
+        else:
+            stored = hash_basic_password(text)
+        seen.add(name)
+        out.append((name, stored))
+    return tuple(out)
+
+
 def parse_options(kind: str, raw: dict | None) -> Options:
     """把 API/DB 里的 dict 解析成校验过的 Options。"""
     raw = dict(raw or {})
@@ -344,6 +431,17 @@ def parse_options(kind: str, raw: dict | None) -> Options:
         request_headers=_as_headers(raw, "request_headers"),
         response_headers=_as_headers(raw, "response_headers"),
         access_log=_as_bool(raw, "access_log", base.access_log),
+        allow_methods=_as_methods(raw),
+        basic_auth_users=_as_basic_users(raw),
+        basic_auth_realm=str(raw.get("basic_auth_realm") or base.basic_auth_realm).strip() or base.basic_auth_realm,
+        rate_limit_rps=_as_float(raw, "rate_limit_rps", base.rate_limit_rps, 0, 100000),
+        rate_limit_burst=_as_int(raw, "rate_limit_burst", base.rate_limit_burst, 0, 100000),
+        rate_limit_status=_as_int(raw, "rate_limit_status", base.rate_limit_status, 400, 599),
+        conn_limit=_as_int(raw, "conn_limit", base.conn_limit, 0, 100000),
+        gzip=_as_bool(raw, "gzip", base.gzip),
+        gzip_types=tuple(t.lower() for t in _as_str_list(raw, "gzip_types")) or DEFAULT_GZIP_TYPES,
+        gzip_min_length=_as_int(raw, "gzip_min_length", base.gzip_min_length, 0, 1 << 30),
+        gzip_level=_as_int(raw, "gzip_level", base.gzip_level, 1, 9),
         root=str(raw.get("root") or "").strip(),
         index_files=_as_str_list(raw, "index_files") or DEFAULT_INDEX,
         autoindex=_as_bool(raw, "autoindex", base.autoindex),
@@ -366,6 +464,8 @@ def parse_options(kind: str, raw: dict | None) -> Options:
             except ValueError:
                 raise ConfigError(f"{label} 里有非法地址：{pat}") from None
 
+    if opts.rate_limit_status not in (429, 503):
+        raise ConfigError("限流返回码只能是 429 或 503")
     if kind in ("static", "spa") and not opts.root:
         raise ConfigError("静态类站点必须填 root（本地目录）")
     if kind in KIND_TARGET and not opts.target:
@@ -395,6 +495,17 @@ def options_to_dict(opts: Options) -> dict:
         "request_headers": dict(opts.request_headers),
         "response_headers": dict(opts.response_headers),
         "access_log": opts.access_log,
+        "allow_methods": list(opts.allow_methods),
+        "basic_auth_users": dict(opts.basic_auth_users),
+        "basic_auth_realm": opts.basic_auth_realm,
+        "rate_limit_rps": opts.rate_limit_rps,
+        "rate_limit_burst": opts.rate_limit_burst,
+        "rate_limit_status": opts.rate_limit_status,
+        "conn_limit": opts.conn_limit,
+        "gzip": opts.gzip,
+        "gzip_types": list(opts.gzip_types),
+        "gzip_min_length": opts.gzip_min_length,
+        "gzip_level": opts.gzip_level,
         "root": opts.root,
         "index_files": list(opts.index_files),
         "autoindex": opts.autoindex,
@@ -407,6 +518,19 @@ def options_to_dict(opts: Options) -> dict:
         "fcgi_index": opts.fcgi_index,
         "fcgi_params": dict(opts.fcgi_params),
     }
+
+
+# ---------------------------------------------------------------- 上游 URL
+
+
+def build_upstream_url(route: Route, upstream: Upstream, path: str, query: str) -> str:
+    """拼上游地址，顺带处理 strip_prefix（location /api/ { proxy_pass http://x/; } 的等价物）。"""
+    fwd = path
+    if route.strip_prefix and route.path_prefix not in ("", "/"):
+        fwd = path[len(route.path_prefix) :] or "/"
+    if not fwd.startswith("/"):
+        fwd = "/" + fwd
+    return upstream.url.rstrip("/") + fwd + (f"?{query}" if query else "")
 
 
 # ---------------------------------------------------------------- IP 白名单

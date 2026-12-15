@@ -6,16 +6,20 @@
 from __future__ import annotations
 
 import html
+import mimetypes
 import os
+from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from aiohttp import web
 
+from . import compress
 from .config import Options, Site
 
 IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
 NO_CACHE = {"Cache-Control": "no-cache"}
+FILE_CHUNK = 64 * 1024
 
 
 def _home() -> Path:
@@ -54,18 +58,57 @@ def _has_dot_segment(rel: str) -> bool:
     return any(seg.startswith(".") for seg in rel.split("/") if seg)
 
 
-def _file(request: web.Request, path: Path, opts: Options, status: int = 200) -> web.FileResponse:
+async def _file(request: web.Request, path: Path, opts: Options, status: int = 200) -> web.StreamResponse:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if compress.eligible(request, opts, status=status, content_type=ctype, length=size):
+        return await _file_gzip(request, path, opts, ctype, status)
+
     resp = web.FileResponse(path, status=status)
     resp.headers["X-Served-By"] = "nginx-view"
     if status == 200:
         for name, value in opts.response_headers:
             resp.headers[name] = value
-    try:
-        # FileResponse 的 content_length 要到 prepare 时才有，这里先记下文件大小给日志/指标用
-        resp._nv_size = path.stat().st_size
-    except OSError:
-        resp._nv_size = 0
+    # FileResponse 的 content_length 要到 prepare 时才有，这里先记下文件大小给日志/指标用
+    resp._nv_size = size
     return resp
+
+
+async def _file_gzip(
+    request: web.Request, path: Path, opts: Options, ctype: str, status: int
+) -> web.StreamResponse:
+    """边读文件边压，不把大文件整个塞进内存。"""
+    out = web.StreamResponse(status=status, headers={"Content-Type": ctype})
+    out.headers["X-Served-By"] = "nginx-view"
+    try:
+        out.headers["Last-Modified"] = formatdate(path.stat().st_mtime, usegmt=True)
+    except OSError:
+        pass
+    if status == 200:
+        for name, value in opts.response_headers:
+            out.headers[name] = value
+    compress.apply_headers(out)
+
+    encoder = compress.new_stream(opts.gzip_level)
+    total = 0
+    await out.prepare(request)
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(FILE_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                await out.write(encoder.compress(chunk))
+        await out.write(encoder.flush())
+        await out.write_eof()
+    except ConnectionResetError:
+        pass
+    out._nv_size = total
+    return out
 
 
 def _listing(request: web.Request, directory: Path, url_path: str) -> web.Response:
@@ -118,17 +161,22 @@ async def serve(request: web.Request, site: Site, url_path: str) -> web.StreamRe
 
     if target.is_dir():
         if not url_path.endswith("/"):
-            raise web.HTTPPermanentRedirect(location=url_path + "/" + (("?" + request.query_string) if request.query_string else ""))
+            # nginx 对「目录少了结尾斜杠」回 301；aiohttp 的 HTTPPermanentRedirect 是 308，
+            # 会保留 POST 方法，和 nginx 的行为不一致，这里显式用 301。
+            location = url_path + "/"
+            if request.query_string:
+                location += "?" + request.query_string
+            raise web.HTTPMovedPermanently(location=location)
         for name in opts.index_files:
             index = target / name
             if index.is_file():
-                return _file(request, index, opts)
+                return await _file(request, index, opts)
         if opts.autoindex:
             return _listing(request, target, url_path)
         raise web.HTTPForbidden(text="nginx-view: no index, autoindex off")
 
     if target.is_file():
-        return _file(request, target, opts)
+        return await _file(request, target, opts)
 
     # SPA 回退：路径里没有扩展名（或不是 /assets/xxx.js 这种）就交给前端路由
     if site.kind == "spa":
@@ -138,5 +186,5 @@ async def serve(request: web.Request, site: Site, url_path: str) -> web.StreamRe
             index_name = opts.index_files[0] if opts.index_files else "index.html"
             index = root / index_name
             if index.is_file():
-                return _file(request, index, opts)
+                return await _file(request, index, opts)
     raise web.HTTPNotFound(text="nginx-view: file not found")

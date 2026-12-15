@@ -153,10 +153,14 @@ TCP / UDP / 邮件站不在 HTTP 端口池里，由 `TcpProxy` / `UdpProxy` 单�
 
 | 文件 | 行数 | 干什么 |
 |---|---|---|
-| `config.py` | ~360 | `Site` / `Route` / `Upstream` / `Snapshot` 数据结构与匹配逻辑、server 参数校验（含 `fcgi_params` 参数名规范化与合法字符校验、自动参数名单 `FCGI_AUTO_PARAMS`） |
-| `engine.py` | ~510 | 代理内核：端口池、快照热替换、流式转发、超时、头注入、IP 过滤 |
-| `static.py` | ~130 | 本地目录与 SPA 回退、目录列表、点文件拦截、`{home}` 根目录解析 |
-| `fastcgi.py` | ~215 | FastCGI RESPONDER 客户端：参数/记录编解码、CGI 头解析、`unix:` 套接字 |
+| `config.py` | ~460 | `Site` / `Route` / `Upstream` / `Snapshot` 数据结构与匹配逻辑、server 参数校验（含 `fcgi_params` 参数名规范化与合法字符校验、自动参数名单 `FCGI_AUTO_PARAMS`、basic auth 口令转 `{SHA}`） |
+| `engine.py` | ~545 | 代理内核：端口池、快照热替换、流式转发与流式 gzip、超时、头注入、方法/鉴权/限流限连前置检查、WebSocket 分流 |
+| `static.py` | ~150 | 本地目录与 SPA 回退、目录列表、点文件拦截、`{home}` 根目录解析、静态文件流式压缩 |
+| `compress.py` | ~60 | gzip 判定（`gzip` / `gzip_types` / `gzip_min_length`）与流式压缩器 |
+| `limits.py` | ~50 | `limit_req` 漏桶（`rate_limit_rps` / `rate_limit_burst`）与 `limit_conn` 并发计数 |
+| `access.py` | ~60 | `auth_basic` 校验（401 + `WWW-Authenticate`）与 `allow_methods`（405 + `Allow`） |
+| `wsproxy.py` | ~120 | WebSocket 升级透传：双向帧桥接、子协议协商、上游握手失败回 502 |
+| `fastcgi.py` | ~190 | FastCGI RESPONDER 客户端：参数/记录编解码、CGI 头解析、`unix:` 套接字 |
 | `tcpproxy.py` | ~210 | 四层 TCP 转发、活跃连接统计 |
 | `udpproxy.py` | ~215 | UDP 转发：按客户端地址建会话、空闲回收、端口重绑指纹 |
 | `balancer.py` | ~155 | 三种调度策略、被动熔断、主动健康探测 |
@@ -222,6 +226,11 @@ TCP / UDP / 邮件站不在 HTTP 端口池里，由 `TcpProxy` / `UdpProxy` 单�
 | `target` | `proxy_pass`（stream）/ `fastcgi_pass` | TCP / UDP / 邮件 / FastCGI 站 |
 | `redirect_to` / `redirect_code` / `keep_path` | `return 301 …` | 跳转站 |
 | `root` / `fcgi_index` / `fcgi_params` | `root` / `fastcgi_index` / `fastcgi_param` | FastCGI 站（`SCRIPT_FILENAME` = `root` + 请求路径，自动带 `REDIRECT_STATUS=200`） |
+| `allow_methods` | `limit_except` 的反向写法 | 方法白名单，空 = 不限；不在名单里回 405 并带 `Allow` 头 |
+| `basic_auth_users` / `basic_auth_realm` | `auth_basic` / `auth_basic_user_file` | 站点级账号口令；口令入库存 `{SHA}`（htpasswd 同格式），不落明文 |
+| `gzip` / `gzip_types` / `gzip_min_length` / `gzip_level` | `gzip` / `gzip_types` / `gzip_min_length` / `gzip_comp_level` | 响应压缩，代理与静态文件都支持流式压；`text/html` 永远算在内 |
+| `rate_limit_rps` / `rate_limit_burst` / `rate_limit_status` | `limit_req` | 按「站点 + 客户端 IP」的漏桶限速，桶满即拒（等价 `nodelay`） |
+| `conn_limit` | `limit_conn` | 单 IP 并发上限，超了回 `rate_limit_status`（默认 503） |
 
 头配置不是文本框：头名按用途分组下拉，值有固定取值的给下拉、没固定结构的给输入框，也能选「自定义」现填；同名头大小写不敏感判重并红框提示。
 
@@ -260,6 +269,17 @@ TCP / UDP / 邮件站不在 HTTP 端口池里，由 `TcpProxy` / `UdpProxy` 单�
 ### 4.8 主题
 
 侧栏底部一个按钮在浅色 / 暗色之间切换，选择写进 `localStorage`（`nginxview-theme`），刷新与重新登录都保持。实现方式是 `<html data-theme="light">` 整组覆盖 `style.css` 里的 CSS 变量（背景、面板、边框、文字、状态色、阴影、输入框底色），组件里不再写死颜色；图表保留固定配色，浅色下同样可辨。
+
+### 4.9 压缩 / 限流限连 / 站点鉴权 / WebSocket
+
+这四块是「对着 nginx 常用指令补的」，都在站点面板里配，保存即生效：
+
+- **gzip**：代理响应边转发边压（`zlib` 流式，不把响应攒进内存），静态文件边读边压。判定顺序对齐 nginx：先看客户端 `Accept-Encoding`，再看状态码（1xx/204/304 跳过）、`HEAD` 跳过、上游已带 `Content-Encoding` 跳过、`Range` 请求跳过、类型不在 `gzip_types` 跳过、长度小于 `gzip_min_length` 跳过。压过的响应去掉 `Content-Length`（改 chunked）并补 `Vary: Accept-Encoding`。
+- **limit_req**：按「站点 + 客户端 IP」的漏桶，`rate_limit_rps` 是每秒令牌数、`rate_limit_burst` 是桶容量；桶满立刻拒（等价 nginx 的 `nodelay`），返回 `rate_limit_status`（503 或 429），带 `Retry-After`。计数表超过 8192 条时顺手清理 60 秒没动的 key。
+- **limit_conn**：同一来源并发超过 `conn_limit` 直接拒，连接结束自动释放；WebSocket 这类长连接也占名额。
+- **auth_basic**：站点级账号，口令保存时算成 htpasswd 的 `{SHA}`，库里没有明文；没带凭据回 401 + `WWW-Authenticate: Basic realm="…"`，多个用户任一对即可。前端口令框永远是空的，「已设置，留空不改」。
+- **allow_methods**：勾选即白名单，其它方法回 405 并带 `Allow` 头；一个都不勾表示不限制。
+- **WebSocket**：`http` 站识别 `Upgrade: websocket` 后不再走普通转发，而是先连上游、再和客户端握手，然后双向桥接文本/二进制帧，子协议透传，ping/pong 由两侧 aiohttp 各自接管。上游握手失败回 502，访问日志记 `101`、路由列标 `(ws)`。
 
 ---
 
@@ -391,8 +411,11 @@ docker compose up -d
 
 - 不做 `rewrite`、`if`、`map`、变量插值（头里只能写字面量，没有 `$host` 这类变量）。
 - TCP 站只透传四层，不卸载 TLS。
-- 不支持 HTTP/2；WebSocket 之外没有别的协议升级。
-- 单管理员模型，无多用户与权限分级。
+- 不支持 HTTP/2；协议升级只做了 WebSocket（`Upgrade: h2c` 之类不处理）。
+- 没有 `proxy_cache`（不经本进程做响应缓存，缓存交给前端/上游 `Cache-Control`）。
+- `limit_req` 是 `nodelay` 语义（超限立刻拒），不做排队等待；计数在进程内存里，重启归零。
+- `gzip` 不支持 `brotli` 与 `gzip_static`（预先压好的 `.gz` 不会被优先使用），也不返回 304 的条件压缩协商。
+- 单管理员模型，无多用户与权限分级；站点级 `auth_basic` 的账号与「控制台管理员」是两套。
 - 单进程；没有集群/端口漂移。
 
 ---
@@ -400,8 +423,10 @@ docker compose up -d
 ## 8. 开发与验证
 
 ```bash
-# 后端测试（97 个用例 + 阶段 13 的 5 个运维口用例，需要 pytest-asyncio）
-.venv\Scripts\python.exe -m pytest -q
+# 端到端验证（自己起临时实例、独立数据目录，不碰 data/nginxview.db）
+python scripts\verify_sites.py       # 139 项：8 类站点 + gzip/鉴权/限流限连/WebSocket/校验/运维口
+python scripts\verify_auth.py        # 29 项：控制台鉴权与优雅退出
+python scripts\verify_sites.py -k 扩展   # 只跑 HTTP 扩展那组
 
 # 生命周期自测（对着正在跑的实例，不需要 pytest）
 python scripts\ctl.py status
@@ -445,7 +470,7 @@ nginx-view/
 ├─ scripts/                      boot.py（启动引导/诊断）· ctl.py（start/stop/reload/status）
 │                                vendor.py（打依赖）· reset_password.py · smoke*.py · demo_upstream.py
 ├─ packaging/                    build.ps1 / build.sh / systemd / install-linux.sh
-├─ docs/screens/                 控制台截图
+├─ docs/screens/                 控制台截图（本机用，已写进 .gitignore，不进仓库）
 ├─ Dockerfile / docker-compose.yml
 ├─ README.md                     安装与参数速查
 └─ data/                         运行时生成：nginxview.db、certs/、nginxview.pid

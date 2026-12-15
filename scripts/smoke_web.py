@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+from runtime_env import child_env  # noqa: E402  （同目录工具，负责把 src/vendor 挂进 PYTHONPATH）
 ADMIN = 18004
 LISTEN = 18444
 DIST = ROOT / "web" / "dist"
@@ -42,11 +44,10 @@ async def main() -> int:
         return 1
 
     tmp = Path(tempfile.mkdtemp(prefix="nv-web-"))
-    env = dict(
-        os.environ,
-        NGINXVIEW_DB=str(tmp / "web.sqlite"),
+    env = child_env(
+        NGINXVIEW_DB=tmp / "web.sqlite",
         NGINXVIEW_BIND="127.0.0.1",
-        NGINXVIEW_ADMIN_PORT=str(ADMIN),
+        NGINXVIEW_ADMIN_PORT=ADMIN,
         NGINXVIEW_ADMIN_USER="smoke",
         NGINXVIEW_ADMIN_PASSWORD="Smoke@2026",
     )

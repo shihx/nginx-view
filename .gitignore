@@ -82,7 +82,9 @@ __scratch__/
 *.swo
 *~
 .~*
-# 截图/导出的临时对照物（docs/screens 里是正式文档图，不在此列）
+# 截图/导出的临时对照物
+# docs/screens 是本机截图库（8085 的 shots 站点直接对外看），只在本地用，不进仓库
+docs/screens/
 *.canvas.png
 tmp_*.png
 tmp_*.jpg
@@ -121,7 +123,6 @@ nginx-view.local.env
 #   scripts/       boot.py / vendor.py / reset_password.py / smoke*.py / demo_upstream.py
 #   tests/         回归用例
 #   packaging/     打包与 systemd 部署脚本
-#   docs/screens/  控制台截图
 #   start.bat start.sh requirements.txt pyproject.toml
 #   Dockerfile docker-compose.yml .dockerignore
 #   README.md PROJECT.md PLAN.md

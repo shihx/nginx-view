@@ -14,12 +14,14 @@ from aiohttp import web
 
 from .balancer import Balancer, NoHealthyUpstream
 from .certs import CertManager
-from .config import Options, Route, Site, Snapshot, Upstream, ip_allowed
+from .config import Options, Route, Site, Snapshot, Upstream, build_upstream_url, ip_allowed
 from .fastcgi import handle as fastcgi_handle
+from .limits import Limiters
 from .metrics import Metrics
 from .static import serve as serve_static
 from .tcpproxy import TcpEvent, TcpProxy
 from .udpproxy import UdpProxy
+from . import access, compress, wsproxy
 
 log = logging.getLogger("nginxview.engine")
 
@@ -47,12 +49,7 @@ ENGINE_KEY = web.AppKey("engine", object)
 
 
 def _build_url(route: Route, upstream: Upstream, path: str, query: str) -> str:
-    fwd = path
-    if route.strip_prefix and route.path_prefix not in ("", "/"):
-        fwd = path[len(route.path_prefix) :] or "/"
-    if not fwd.startswith("/"):
-        fwd = "/" + fwd
-    return upstream.url.rstrip("/") + fwd + (f"?{query}" if query else "")
+    return build_upstream_url(route, upstream, path, query)
 
 
 def _forward_headers(request: web.Request, client_ip: str, host_header: str) -> dict[str, str]:
@@ -144,6 +141,17 @@ async def _handle(request: web.Request) -> web.StreamResponse:
         )
 
 
+def _site_key(site: Site, local_port: int | None) -> str:
+    """限流限连的计数口径：同一个站点 + 同一个客户端 IP。"""
+    host = site.hosts[0] if site.hosts else "*"
+    return f"{site.kind}@{local_port}:{host}"
+
+
+def _too_many(reason: str, status: int, retry_after: bool = False) -> web.Response:
+    headers = {"Retry-After": "1"} if retry_after else {}
+    return web.Response(status=status, text=f"nginx-view: {reason}", headers=headers)
+
+
 async def _dispatch(request, engine, meta, host_header, path, query, client_ip):
     """按站点类型分流：反代 / 静态目录 / Web 服务 / 跳转 / FastCGI。"""
     transport = request.transport
@@ -157,9 +165,36 @@ async def _dispatch(request, engine, meta, host_header, path, query, client_ip):
     opts = site.options
     meta["log"] = opts.access_log
 
+    # 顺序和 nginx 的请求处理阶段一致：IP 限制 → 方法 → 鉴权 → 限流 → 限连
     if not ip_allowed(client_ip, opts):
         raise web.HTTPForbidden(text="nginx-view: ip not allowed")
 
+    access.check_method(request, opts)
+
+    denied = access.check_basic(request, opts)
+    if denied is not None:
+        meta["status"] = denied.status
+        return denied
+
+    key = f"{_site_key(site, local_port)}|{client_ip}"
+    if not engine.limits.allow_request(key, opts.rate_limit_rps, opts.rate_limit_burst):
+        meta["status"] = opts.rate_limit_status
+        return _too_many("请求过于频繁（limit_req）", opts.rate_limit_status, retry_after=True)
+
+    if opts.conn_limit and not engine.limits.enter(key, opts.conn_limit):
+        meta["status"] = opts.rate_limit_status
+        return _too_many("同一来源并发连接过多（limit_conn）", opts.rate_limit_status)
+
+    try:
+        return await _serve(request, engine, meta, site, route, host_header, path, query, client_ip)
+    finally:
+        if opts.conn_limit:
+            engine.limits.leave(key)
+
+
+async def _serve(request, engine, meta, site: Site, route: Route | None, host_header, path, query, client_ip):
+    """通过前置检查之后，真正按站点类型出内容。"""
+    opts = site.options
     if site.kind == "redirect":
         meta["route"] = "redirect"
         return _redirect(site, path, query, meta)
@@ -170,7 +205,7 @@ async def _dispatch(request, engine, meta, host_header, path, query, client_ip):
         resp = await fastcgi_handle(request, site, path, query, client_ip)
         meta["status"] = resp.status
         meta["size"] = len(resp.body) if isinstance(resp.body, (bytes, bytearray)) else 0
-        return resp
+        return _gzip_fastcgi(request, opts, resp)
 
     if site.serves_files:
         meta["route"] = "static" if site.kind == "static" else "spa"
@@ -181,7 +216,33 @@ async def _dispatch(request, engine, meta, host_header, path, query, client_ip):
 
     assert route is not None
     meta["route"] = route.path_prefix
+    if wsproxy.is_websocket(request):
+        return await wsproxy.proxy(request, engine, meta, site, route, path, query, client_ip)
     return await _proxy(request, engine, meta, site, route, host_header, path, query, client_ip)
+
+
+def _gzip_fastcgi(request, opts: Options, resp: web.Response) -> web.Response:
+    """FastCGI 的响应体本来就在内存里，直接整体压掉。"""
+    body = resp.body
+    if not isinstance(body, (bytes, bytearray)):
+        return resp
+    if not compress.eligible(
+        request,
+        opts,
+        status=resp.status,
+        content_type=resp.headers.get("Content-Type"),
+        length=len(body),
+        already_encoded="Content-Encoding" in resp.headers,
+    ):
+        return resp
+    headers = {
+        name: value
+        for name, value in resp.headers.items()
+        if name.lower() not in ("content-length", "content-encoding")
+    }
+    out = web.Response(status=resp.status, body=compress.encode_bytes(bytes(body), opts.gzip_level), headers=headers)
+    compress.apply_headers(out)
+    return out
 
 
 def _redirect(site: Site, path: str, query: str, meta: dict) -> web.Response:
@@ -294,24 +355,44 @@ async def _proxy(request, engine, meta, site: Site, route: Route, host_header, p
     if upstream is not None:
         meta["upstream"] = upstream.url
 
+    # gzip：上游没压过、类型和长度都满足才压，压的时候流式进行，不把响应攒进内存
+    gz = compress.eligible(
+        request,
+        opts,
+        status=resp.status,
+        content_type=resp.headers.get("Content-Type"),
+        length=resp.content_length,
+        already_encoded="Content-Encoding" in resp.headers,
+    )
+
     out = web.StreamResponse(status=resp.status, reason=resp.reason)
     for raw_name, raw_value in resp.raw_headers:
         name = raw_name.decode("latin-1")
-        if name.lower() in HOP_BY_HOP:
+        low = name.lower()
+        if low in HOP_BY_HOP:
+            continue
+        if gz and low in ("content-length", "content-encoding"):
             continue
         out.headers.add(name, raw_value.decode("latin-1"))
     if upstream is not None:
         out.headers["X-Upstream"] = upstream.url
     for name, value in opts.response_headers:
         out.headers[name] = value
+    if gz:
+        compress.apply_headers(out)
 
     size = 0
     try:
         await out.prepare(request)
         if request.method != "HEAD" and resp.status not in (204, 304):
+            encoder = compress.new_stream(opts.gzip_level) if gz else None
             async for chunk in resp.content.iter_chunked(CHUNK):
-                await out.write(chunk)
+                await out.write(encoder.compress(chunk) if encoder is not None else chunk)
                 size += len(chunk)
+            if encoder is not None:
+                tail = encoder.flush()
+                if tail:
+                    await out.write(tail)
         await out.write_eof()
     except ConnectionResetError:
         log.debug("client disconnected during %s", request.path)
@@ -336,6 +417,7 @@ class ProxyEngine:
         self.probe_timeout = 3.0
         self._snapshot = Snapshot()
         self.balancer = Balancer()
+        self.limits = Limiters()
         self.cert_manager = CertManager(cert_dir) if cert_dir else None
         self._tls: set[int] = set()
         self._cert_gen = -1

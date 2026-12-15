@@ -213,13 +213,20 @@ main { display: flex; flex-direction: column; overflow: hidden; }
 .grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
+/* 两栏骨架（站点列表 + 编辑面板）。必须写在下面的 @media 之前：
+   同权重下后写的规则生效，放后面会把窄屏的单列规则顶掉。 */
+.split { display: grid; grid-template-columns: minmax(0, 320px) minmax(0, 1fr); gap: 16px; align-items: start; }
+
 @media (max-width: 1180px) {
   .grid.c4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.c3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 1080px) {
-  .split { grid-template-columns: 1fr; }
+  /* minmax(0,1fr) 而不是 1fr：1fr 的最小值是 auto，表格里的 nowrap 内容会把卡片顶宽 */
+  .split { grid-template-columns: minmax(0, 1fr); }
+  /* 窄屏下表格依旧 nowrap，让它自己在卡片里横向滚动，别撑破整页 */
+  .split > .card { min-width: 0; overflow-x: auto; }
 }
 
 @media (max-width: 960px) {
@@ -402,8 +409,6 @@ textarea.input { font-family: var(--mono); font-size: 12.5px; resize: vertical; 
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
   z-index: 60;
 }
-
-.split { display: grid; grid-template-columns: minmax(0, 320px) minmax(0, 1fr); gap: 16px; align-items: start; }
 
 .empty { color: var(--muted); font-size: 13px; padding: 28px; text-align: center; }
 

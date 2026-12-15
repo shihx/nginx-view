@@ -8,6 +8,7 @@ import os
 import platform
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -213,6 +214,34 @@ class SettingsIn(BaseModel):
     session_hours: float | None = Field(default=None, ge=0.02, le=720.0)
 
 
+def admin_addr() -> tuple[str, int]:
+    """控制台地址。
+
+    `nginx-view --port 8080` 走 main.run，会先把地址写进环境变量；
+    直接用 `uvicorn nginxview.main:app --port 8080` 时没人写环境变量，
+    这里再从命令行补一次，免得设置页显示成默认的 8000。
+    """
+    host = os.environ.get("NGINXVIEW_ADMIN_HOST") or ""
+    port = os.environ.get("NGINXVIEW_ADMIN_PORT") or ""
+    if host and port:
+        return host, int(port)
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]
+        elif arg.startswith("--host="):
+            host = arg.split("=", 1)[1]
+        elif arg == "--port" and i + 1 < len(argv):
+            port = argv[i + 1]
+        elif arg.startswith("--port="):
+            port = arg.split("=", 1)[1]
+    try:
+        port_num = int(port) if port else 8000
+    except ValueError:
+        port_num = 8000
+    return host or "127.0.0.1", port_num
+
+
 def create_app(
     store: Store,
     engine: ProxyEngine,
@@ -237,8 +266,7 @@ def create_app(
         timeout=float(current.get("probe_timeout", 3.0)),
     )
 
-    admin_host = os.environ.get("NGINXVIEW_ADMIN_HOST", "127.0.0.1")
-    admin_port = int(os.environ.get("NGINXVIEW_ADMIN_PORT", "8000"))
+    admin_host, admin_port = admin_addr()
 
     # ---------- 控制台鉴权 ----------
     auth = Auth(store, enabled=auth_enabled())

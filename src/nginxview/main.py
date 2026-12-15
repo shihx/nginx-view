@@ -170,7 +170,12 @@ def run(argv: list[str] | None = None) -> None:
     logging.getLogger("nginxview").info("控制台 http://%s:%s（pid %s）", args.host, args.port, os.getpid())
 
     # 用 Server 而不是 uvicorn.run，才能把句柄交给 /api/shutdown 做优雅退出
-    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="info")
+    # proxy_headers=False：uvicorn 默认会把 X-Forwarded-For 写成 request.client，
+    # 那样 reload/shutdown 的「只认真实对端」就形同虚设（挂在反代后面时谁都能停机）；
+    # 客户端 IP 的展示仍由 api.client_key 自己读这个头，两者分工不冲突。
+    config = uvicorn.Config(
+        app, host=args.host, port=args.port, log_level="info", proxy_headers=False
+    )
     server = uvicorn.Server(config)
     app.state.server = server
     _write_pid(args.host, args.port)

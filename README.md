@@ -159,6 +159,13 @@ nginx-view [--host 127.0.0.1] [--port 8000] [--bind 0.0.0.0]
 | `redirect_to` / `redirect_code` / `keep_path` | `return 301 …` | 仅 `redirect`：目标地址、状态码（301/302/303/307/308）、是否保留原路径与查询串 |
 | `root` / `fcgi_index` | `root` + `fastcgi_index` | 仅 `fastcgi`：`SCRIPT_FILENAME` = `root` + 请求路径，目录请求补 `fcgi_index` |
 | `fcgi_params` | `fastcgi_param` | 仅 `fastcgi`：追加/覆盖下发给 PHP 的 CGI 参数（名字统一大写，只允许字母数字下划线）；`SCRIPT_FILENAME`、`QUERY_STRING`、`REQUEST_METHOD` 等标准参数自动生成，写同名的会覆盖默认值，例如 `HTTPS=on` |
+| `allow_methods` | `limit_except` 反向写法 | 方法白名单，空 = 不限；其它方法回 405 + `Allow` |
+| `basic_auth_users` / `basic_auth_realm` | `auth_basic` | 站点级账号口令，入库存 htpasswd 同格式的 `{SHA}`，无凭据回 401 + `WWW-Authenticate` |
+| `gzip` / `gzip_types` / `gzip_min_length` / `gzip_level` | `gzip` / `gzip_types` / `gzip_min_length` / `gzip_comp_level` | 代理与静态文件都流式压缩；`HEAD`、`Range`、已压过的上游响应跳过 |
+| `rate_limit_rps` / `rate_limit_burst` / `rate_limit_status` | `limit_req` | 按「站点 + 客户端 IP」漏桶限速，桶满即拒（`nodelay` 语义），状态码可选 503 / 429 |
+| `conn_limit` | `limit_conn` | 单 IP 并发上限，超了回 `rate_limit_status` |
+
+`http` 站同时透传 WebSocket：识别 `Upgrade: websocket` 后双向桥接帧，子协议透传，日志记 `101`。
 
 `X-Forwarded-For / -Proto / -Host`、`X-Real-IP`、`Server` 由代理自动处理，`Connection` 等逐跳头会被丢弃。
 
@@ -289,21 +296,29 @@ PROJECT.md       架构 / 功能 / 部署详细说明
 
 ## 测试与冒烟
 
+不用先 `pip install`：下面这些用系统 `python` 直接跑就行，脚本会自己把 `src` 和 `vendor/` 挂进 `PYTHONPATH`。
+
 ```bash
-.venv\Scripts\python.exe -m pytest -q          # 97 passed（含 11 个鉴权用例）
-.venv\Scripts\python.exe scripts\smoke_web.py  # 控制台 23 项（含登录链路）
+python scripts\verify_sites.py   # 139 项：8 类站点 + gzip/基本认证/限流限连/WebSocket/参数校验/运维口
+python scripts\verify_auth.py    # 控制台鉴权 29 项：初始化/登录/限流/改密/退出
+python scripts\smoke_web.py      # 控制台页面依赖的接口 23 项（含登录链路）
+python scripts\smoke.py          # 基础转发
+python scripts\smoke_lb.py       # 负载均衡与故障摘除
+python scripts\smoke_tls.py      # 证书上传与 TLS 握手
+python scripts\smoke_logs.py     # 日志落库与指标
 ```
 
-阶段 13 新增的本机运维口用例在 `tests/test_ctl.py`（5 例：回环放行 / 非回环 403 / reload 建快照 / shutdown 置位 / health 字段），需要 `pytest-asyncio`。
+`verify_*` 会起独立实例（独立 `NGINXVIEW_HOME`、独立端口、脚本自带假上游），不碰 `data/nginxview.db`；`smoke*` 各自独占 `data/smoke*.db`，每次从空库开始跑。
 
-其余冒烟脚本各自起临时端口，不会碰你正在跑的实例：`smoke.py`（基础转发）、`smoke_lb.py`（负载均衡）、`smoke_tls.py`（TLS）、`smoke_logs.py`（日志与指标）。
+仓库里带 `tests/` 时，也可以用 `.venv\Scripts\python.exe -m pytest -q` 跑那批回归用例（需要 `pytest-asyncio`）。
 
 ## 已知限制
 
 - 控制台鉴权是**单管理员**模型，没有多用户/权限分级；对外暴露请配 HTTPS（Cookie 才会带 `Secure`）
 - 不支持 nginx 的 `rewrite` 规则、`if`、`map`、变量插值（`$host` 之类），头配置里请写字面量
 - TCP 站只做四层透传，不做 TLS 卸载
-- 暂不支持 HTTP/2 与 WebSocket 以外的协议升级
+- 暂不支持 HTTP/2；协议升级只做了 WebSocket（`h2c` 等不处理）
+- 没有 `proxy_cache`、`brotli`、`gzip_static`；`limit_req` 是 `nodelay` 语义（超限即拒，不排队）
 - 单进程；热点场景请按端口/域名拆成多个实例（配置可共用同一个 SQLite）
 
 ## 故障排查
